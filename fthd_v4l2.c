@@ -21,6 +21,7 @@
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-event.h>
 #include <media/videobuf2-dma-sg.h>
+#include <linux/pm_runtime.h>
 #include "fthd_drv.h"
 #include "fthd_hw.h"
 #include "fthd_isp.h"
@@ -408,9 +409,19 @@ static int fthd_v4l2_open(struct file *filp)
 	struct fthd_private *dev_priv = video_drvdata(filp);
 	int ret;
 
+	/* Resume the camera (runtime_resume -> fthd_hw_up) and hold a runtime-PM
+	 * reference for as long as this handle stays open. */
+	ret = pm_runtime_resume_and_get(&dev_priv->pdev->dev);
+	if (ret < 0)
+		return ret;
+
 	ret = v4l2_fh_open(filp);
-	if (!ret)
+	if (!ret) {
 		atomic_inc(&dev_priv->users);
+	} else {
+		pm_runtime_mark_last_busy(&dev_priv->pdev->dev);
+		pm_runtime_put_autosuspend(&dev_priv->pdev->dev);
+	}
 
 	return ret;
 }
@@ -422,6 +433,11 @@ static int fthd_v4l2_release(struct file *filp)
 
 	ret = vb2_fop_release(filp);
 	atomic_dec(&dev_priv->users);
+
+	/* Release the PM reference; the camera autosuspends once the last
+	 * handle is gone and the idle delay elapses. */
+	pm_runtime_mark_last_busy(&dev_priv->pdev->dev);
+	pm_runtime_put_autosuspend(&dev_priv->pdev->dev);
 
 	return ret;
 }
