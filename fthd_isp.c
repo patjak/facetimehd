@@ -116,7 +116,8 @@ static int isp_acpi_set_power(struct fthd_private *dev_priv, int power)
 
 	result = buffer.pointer;
 
-	if (result->type != ACPI_TYPE_INTEGER || result->integer.value != 0) {
+	if (!result || result->type != ACPI_TYPE_INTEGER ||
+	    result->integer.value != 0) {
 		dev_err(&dev_priv->pdev->dev,
 			"Invalid ACPI response (len: %Ld)\n", buffer.length);
 		ret = -EINVAL;
