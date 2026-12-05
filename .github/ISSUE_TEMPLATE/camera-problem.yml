@@ -1,0 +1,77 @@
+name: Report a camera problem
+description: Report a build error, a missing camera, or a video or suspend problem.
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check the [known issues](https://github.com/patjak/facetimehd/wiki#known-issues) first.
+        [Reporting a camera problem](https://github.com/patjak/facetimehd/wiki/Reporting-a-camera-problem)
+        lists what to include and the commands that collect it. If you have the driver source,
+        `bash scripts/collect-camera-report.sh` collects diagnostic data into two text files.
+        It does not open the camera; the capture test is on the wiki page.
+
+  - type: dropdown
+    id: problem-type
+    attributes:
+      label: Where does it fail?
+      options:
+        - Building or installing the driver
+        - Loading the driver or finding the camera
+        - Capturing video or using an application
+        - After suspend or resume
+        - Other or unsure
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened?
+      description: Include the steps to reproduce it, what you expected, and the exact error or symptom. Name the application if the problem happens there.
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Mac model, Linux version, and camera
+      description: |
+        Open a terminal and run these commands one line at a time. Paste the output, including any errors, or mention which commands returned nothing.
+
+        ```sh
+        cat /sys/class/dmi/id/product_name
+        grep '^PRETTY_NAME=' /etc/os-release
+        uname -r
+        lspci -Dnnk -d 14e4:1570
+        ```
+      render: text
+    validations:
+      required: true
+
+  - type: input
+    id: driver-source
+    attributes:
+      label: How did you install the driver?
+      description: Give the package name and version or the Git repository and commit. If you built it from a Git checkout, run git rev-parse HEAD there. You can say unsure.
+    validations:
+      required: true
+
+  - type: input
+    id: firmware-source
+    attributes:
+      label: How did you install the firmware?
+      description: For example facetimehd-firmware with the default firmware 5.60.0, `make FW_VER=1.43.0`, or a distribution package and its version. You can say unsure.
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or report
+      description: |
+        Paste the first compiler error and surrounding lines for a build problem.
+        For a camera problem, use the commands in
+        [Reporting a camera problem](https://github.com/patjak/facetimehd/wiki/Reporting-a-camera-problem)
+        or run `bash scripts/collect-camera-report.sh` from the driver source.
+        You can attach the text files here. Review them for private details before sharing.
