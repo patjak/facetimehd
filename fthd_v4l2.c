@@ -326,8 +326,10 @@ static int fthd_start_streaming(struct vb2_queue *vq, unsigned int count)
 	pr_debug("count = %d\n", count);
 	dev_priv->sequence = 0;
 
+	fthd_set_link_aspm(dev_priv, true);
 	ret = fthd_start_channel(dev_priv, 0);
 	if (ret) {
+		fthd_set_link_aspm(dev_priv, false);
 		/* vb2 owns the buffers again if the queue never starts. */
 		for (i = 0; i < FTHD_BUFFERS; i++) {
 			ctx = dev_priv->h2t_bufs + i;
@@ -388,6 +390,8 @@ static void fthd_stop_streaming(struct vb2_queue *vq)
 		}
 	    }
 	}
+
+	fthd_set_link_aspm(dev_priv, false);
 }
 
 static struct vb2_ops vb2_queue_ops = {

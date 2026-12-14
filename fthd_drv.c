@@ -360,6 +360,62 @@ out:
 	pci_disable_device(pdev);
 }
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+static bool idle_aspm = true;
+module_param(idle_aspm, bool, 0644);
+MODULE_PARM_DESC(idle_aspm,
+	"Allow PCIe ASPM L1 on the camera link while it is not streaming, "
+	"so the CPU package can reach deep C-states (default: true)");
+
+/*
+ * The ISP hangs if the link enters a low-power state while streaming, so ASPM
+ * is always off while a stream runs. When idle, L1 is allowed (if idle_aspm);
+ * without it the whole package is held at PC3, costing about 1 W.
+ */
+void fthd_set_link_aspm(struct fthd_private *dev_priv, bool streaming)
+{
+	struct pci_dev *pdev = dev_priv->pdev;
+	u16 lnkctl;
+
+	if (streaming || !idle_aspm) {
+		/*
+		 * Not pci_disable_link_state(): states it disables can never be
+		 * re-enabled by pci_enable_link_state(). Ask the ASPM core for
+		 * "no ASPM" (honoured under the default policy) and clear ASPM
+		 * control in LNKCTL directly, which also covers the powersave/
+		 * powersupersave policies. Remember what was set for later.
+		 */
+		pcie_capability_read_word(pdev, PCI_EXP_LNKCTL, &lnkctl);
+		if (lnkctl & PCI_EXP_LNKCTL_ASPMC)
+			dev_priv->saved_aspmc = lnkctl & PCI_EXP_LNKCTL_ASPMC;
+		pci_enable_link_state(pdev, 0);
+		pcie_capability_clear_word(pdev, PCI_EXP_LNKCTL,
+					   PCI_EXP_LNKCTL_ASPMC);
+		return;
+	}
+
+	/* Idle: allow L1 (never L0s, which was never tested here). */
+	if (pci_enable_link_state(pdev, PCIE_LINK_STATE_L1))
+		return;	/* OS has no ASPM control; leave the link alone */
+	/*
+	 * If the ASPM core already believed L1 was enabled (non-default
+	 * policy) it won't rewrite LNKCTL, so put back the L1 bit we cleared.
+	 */
+	if (dev_priv->saved_aspmc & PCI_EXP_LNKCTL_ASPM_L1)
+		pcie_capability_set_word(pdev, PCI_EXP_LNKCTL,
+					 PCI_EXP_LNKCTL_ASPM_L1);
+}
+#else
+/* No pci_enable_link_state() before 6.3: keep ASPM off, as before. */
+void fthd_set_link_aspm(struct fthd_private *dev_priv, bool streaming)
+{
+	if (streaming)
+		pci_disable_link_state(dev_priv->pdev, PCIE_LINK_STATE_L0S |
+				       PCIE_LINK_STATE_L1 |
+				       PCIE_LINK_STATE_CLKPM);
+}
+#endif
+
 static int fthd_pci_init(struct fthd_private *dev_priv)
 {
 	struct pci_dev *pdev = dev_priv->pdev;
@@ -372,9 +428,8 @@ static int fthd_pci_init(struct fthd_private *dev_priv)
 		return ret;
 	}
 
-	/* ASPM must be disabled on the device or it hangs while streaming */
-	pci_disable_link_state(pdev, PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1 |
-			       PCIE_LINK_STATE_CLKPM);
+	/* ASPM off until the firmware is up (see fthd_set_link_aspm) */
+	fthd_set_link_aspm(dev_priv, true);
 
 	ret = fthd_pci_reserve_mem(dev_priv);
 	if (ret)
@@ -502,6 +557,9 @@ static int fthd_pci_probe(struct pci_dev *pdev,
 	ret = fthd_debugfs_init(dev_priv);
 	if (ret)
 		goto fail_v4l2;
+
+	/* Firmware is up and nothing is streaming: let the link idle. */
+	fthd_set_link_aspm(dev_priv, false);
 	return 0;
 fail_v4l2:
 	fthd_v4l2_unregister(dev_priv);
@@ -538,6 +596,14 @@ static int fthd_pci_suspend(struct pci_dev *pdev, pm_message_t state)
 			 "camera is in use; close video applications before suspend\n");
 		return -EBUSY;
 	}
+
+	/*
+	 * Leaving the link in L1 into system sleep makes the root port signal
+	 * a wake a few seconds later. Go back to ASPM off, as before idle
+	 * ASPM; resume re-runs probe, which allows L1 again.
+	 */
+	if (dev_priv)
+		fthd_set_link_aspm(dev_priv, true);
 
 	fthd_pci_remove(pdev);
 

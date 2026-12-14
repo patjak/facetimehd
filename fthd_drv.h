@@ -53,6 +53,7 @@ struct fw_channel {
 
 struct fthd_private {
 	struct pci_dev *pdev;
+	u16 saved_aspmc;	/* LNKCTL ASPM bits saved while streaming */
 	unsigned int dma_mask;
 
 	struct v4l2_device v4l2_dev;
@@ -129,5 +130,7 @@ struct fthd_private {
 	unsigned int sequence;
 	struct dentry *debugfs;
 };
+
+void fthd_set_link_aspm(struct fthd_private *dev_priv, bool streaming);
 
 #endif
