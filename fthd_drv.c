@@ -30,6 +30,20 @@
 #include "fthd_v4l2.h"
 #include "fthd_debugfs.h"
 
+static void fthd_pci_release_mem(struct fthd_private *dev_priv)
+{
+	if (dev_priv->s2_io)
+		iounmap(dev_priv->s2_io);
+	if (dev_priv->s2_mem)
+		iounmap(dev_priv->s2_mem);
+	if (dev_priv->isp_io)
+		iounmap(dev_priv->isp_io);
+
+	pci_release_region(dev_priv->pdev, FTHD_PCI_S2_IO);
+	pci_release_region(dev_priv->pdev, FTHD_PCI_S2_MEM);
+	pci_release_region(dev_priv->pdev, FTHD_PCI_ISP_IO);
+}
+
 static int fthd_pci_reserve_mem(struct fthd_private *dev_priv)
 {
 	unsigned long start;
@@ -74,6 +88,12 @@ static int fthd_pci_reserve_mem(struct fthd_private *dev_priv)
 	len = pci_resource_len(dev_priv->pdev, FTHD_PCI_ISP_IO);
 	dev_priv->isp_io = ioremap(start, len);
 	dev_priv->isp_io_len = len;
+
+	if (!dev_priv->s2_io || !dev_priv->s2_mem || !dev_priv->isp_io) {
+		dev_err(&dev_priv->pdev->dev, "Failed to map PCI resources\n");
+		fthd_pci_release_mem(dev_priv);
+		return -ENOMEM;
+	}
 
 	pr_debug("Allocated S2 regs (BAR %d). %u bytes at 0x%p\n",
 		 FTHD_PCI_S2_IO, dev_priv->s2_io_len, dev_priv->s2_io);
@@ -222,6 +242,8 @@ static void fthd_handle_irq(struct fthd_private *dev_priv, struct fw_channel *ch
 static void fthd_irq_uninstall(struct fthd_private *dev_priv)
 {
 	free_irq(dev_priv->pdev->irq, dev_priv);
+	/* The handler can't queue new work anymore, wait for what is left */
+	cancel_work_sync(&dev_priv->irq_work);
 }
 
 static void fthd_irq_work(struct work_struct *work)
@@ -230,9 +252,9 @@ static void fthd_irq_work(struct work_struct *work)
 	struct fw_channel *chan;
 
 	u32 pending;
-	int i = 0;
+	int i, loops;
 
-	while(i++ < 500) {
+	for (loops = 0; loops < 500; loops++) {
 		spin_lock_irq(&dev_priv->io_lock);
 		pending = FTHD_ISP_REG_READ(ISP_IRQ_STATUS);
 		spin_unlock_irq(&dev_priv->io_lock);
@@ -257,9 +279,10 @@ static void fthd_irq_work(struct work_struct *work)
 		}
 	}
 
-	if (i >= 500) {
+	if (loops == 500) {
 		dev_err(&dev_priv->pdev->dev, "irq stuck, disabling\n");
-		fthd_irq_uninstall(dev_priv);
+		/* Only mask it here, the remove path still has to free it */
+		disable_irq(dev_priv->pdev->irq);
 	}
 	pci_write_config_dword(dev_priv->pdev, 0x94, 0x200);
 }
@@ -323,8 +346,9 @@ static void fthd_pci_remove(struct pci_dev *pdev)
 	struct fthd_private *dev_priv;
 
 	dev_priv = pci_get_drvdata(pdev);
+	/* Already torn down by a failed resume, which disabled the device */
 	if (!dev_priv)
-		goto out;
+		return;
 	pci_set_drvdata(pdev, NULL);
 
 	fthd_debugfs_exit(dev_priv);
@@ -335,8 +359,6 @@ static void fthd_pci_remove(struct pci_dev *pdev)
 
 	fthd_irq_uninstall(dev_priv);
 
-	cancel_work_sync(&dev_priv->irq_work);
-
 	isp_uninit(dev_priv);
 
 	fthd_hw_deinit(dev_priv);
@@ -345,18 +367,8 @@ static void fthd_pci_remove(struct pci_dev *pdev)
 
 	pci_disable_msi(pdev);
 
-	if (dev_priv->s2_io)
-		iounmap(dev_priv->s2_io);
-	if (dev_priv->s2_mem)
-		iounmap(dev_priv->s2_mem);
-	if (dev_priv->isp_io)
-		iounmap(dev_priv->isp_io);
-
-	pci_release_region(pdev, FTHD_PCI_S2_IO);
-	pci_release_region(pdev, FTHD_PCI_S2_MEM);
-	pci_release_region(pdev, FTHD_PCI_ISP_IO);
+	fthd_pci_release_mem(dev_priv);
 	kfree(dev_priv);
-out:
 	pci_disable_device(pdev);
 }
 
@@ -413,9 +425,7 @@ fail_irq:
 fail_msi:
 	pci_disable_msi(pdev);
 fail_reserve:
-	pci_release_region(pdev, FTHD_PCI_S2_IO);
-	pci_release_region(pdev, FTHD_PCI_S2_MEM);
-	pci_release_region(pdev, FTHD_PCI_ISP_IO);
+	fthd_pci_release_mem(dev_priv);
 fail_enable:
 	pci_disable_device(pdev);
 	return ret;
@@ -481,15 +491,15 @@ static int fthd_pci_probe(struct pci_dev *pdev,
 
 	ret = fthd_pci_init(dev_priv);
 	if (ret)
-		goto fail_work;
+		goto fail_free;
 
 	ret = fthd_buffer_init(dev_priv);
 	if (ret)
-		goto fail_pci;
+		goto fail_irq;
 
 	ret = fthd_hw_init(dev_priv);
 	if (ret)
-		goto fail_buffer;
+		goto fail_irq;
 
 	ret = fthd_firmware_start(dev_priv);
 	if (ret)
@@ -508,19 +518,21 @@ fail_v4l2:
 fail_firmware:
 	fthd_stop_firmware(dev_priv);
 fail_hw:
+	/* irq_work uses the channels and buffers, stop it before freeing them */
+	fthd_irq_uninstall(dev_priv);
+	isp_uninit(dev_priv);
 	fthd_hw_deinit(dev_priv);
+	goto fail_buffer;
+fail_irq:
+	fthd_irq_uninstall(dev_priv);
 fail_buffer:
 	fthd_buffer_exit(dev_priv);
-fail_pci:
-	fthd_irq_uninstall(dev_priv);
 	pci_disable_msi(pdev);
-	pci_release_region(pdev, FTHD_PCI_S2_IO);
-	pci_release_region(pdev, FTHD_PCI_S2_MEM);
-	pci_release_region(pdev, FTHD_PCI_ISP_IO);
+	fthd_pci_release_mem(dev_priv);
 	pci_disable_device(pdev);
-
-fail_work:
-	cancel_work_sync(&dev_priv->irq_work);
+	/* A failed resume leaves the driver bound, don't leave a stale pointer */
+	pci_set_drvdata(pdev, NULL);
+fail_free:
 	kfree(dev_priv);
 	return ret;
 }
